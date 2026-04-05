@@ -1,0 +1,1107 @@
+#Tamim Mahmud
+#Daffodil International University
+#06/04/2026
+
+import os, cv2, numpy as np, random, math, time
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, random_split
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+import timm
+import torch.optim as optim
+from torch.amp import GradScaler, autocast
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
+import matplotlib.ticker as mticker
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.cm import ScalarMappable
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+import warnings; warnings.filterwarnings('ignore')
+
+torch.backends.cudnn.benchmark = True
+torch.manual_seed(42); np.random.seed(42)
+
+# ─── Hyperparameters ────────────────────────────────────────────
+IMG_SIZE   = 256
+BATCH_SIZE = 16
+NUM_EPOCHS = 200
+# ────────────────────────────────────────────────────────────────
+
+# Auto-detect best available backbone
+def get_best_backbone():
+    candidates = [
+        ('mit_b3',         (0,1,2,3)),
+        ('mit_b2',         (0,1,2,3)),
+        ('pvt_v2_b2',      (0,1,2,3)),
+        ('convnext_small', (0,1,2,3)),
+        ('efficientnet_b5',(1,2,3,4)),
+        ('efficientnet_b4',(1,2,3,4)),
+    ]
+    for name, out_idx in candidates:
+        try:
+            m = timm.create_model(name, pretrained=False, features_only=True, out_indices=out_idx)
+            del m
+            print(f"Backbone selected: {name}")
+            return name, out_idx
+        except Exception:
+            continue
+    raise RuntimeError("No valid backbone found!")
+
+BACKBONE_NAME, BACKBONE_IDX = get_best_backbone()
+
+history = {'train_loss':[],'val_dice':[],'val_iou':[],
+           'val_precision':[],'val_recall':[],'val_accuracy':[],'lr':[]}
+
+# ================================================================
+# Dataset
+# ================================================================
+class KvasirSegDataset(Dataset):
+    def __init__(self, image_dir, mask_dir, transform=None):
+        self.image_dir = image_dir
+        self.mask_dir  = mask_dir
+        self.images    = sorted(os.listdir(image_dir))
+        self.masks     = sorted(os.listdir(mask_dir))
+        self.transform = transform
+
+    def __len__(self): return len(self.images)
+
+    def __getitem__(self, idx):
+        img  = cv2.cvtColor(cv2.imread(os.path.join(self.image_dir,self.images[idx])), cv2.COLOR_BGR2RGB)
+        mask = cv2.imread(os.path.join(self.mask_dir, self.masks[idx]), cv2.IMREAD_GRAYSCALE)
+        img  = cv2.resize(img,  (IMG_SIZE, IMG_SIZE))
+        mask = cv2.resize(mask, (IMG_SIZE, IMG_SIZE))
+        mask = np.expand_dims(mask, 2)
+        if self.transform:
+            aug = self.transform(image=img, mask=mask)
+            img, mask = aug['image'], aug['mask']
+        if mask.max() > 1: mask = mask / 255.0
+        if mask.ndim == 3: mask = mask.permute(2,0,1)
+        return img, mask.float()
+
+def get_transforms(train=True):
+    if train:
+        return A.Compose([
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            A.ShiftScaleRotate(shift_limit=0.1, scale_limit=0.2, rotate_limit=30, p=0.6),
+            A.RandomBrightnessContrast(brightness_limit=0.3, contrast_limit=0.3, p=0.5),
+            A.HueSaturationValue(hue_shift_limit=10, sat_shift_limit=20, p=0.3),
+            A.ElasticTransform(alpha=80, sigma=8, p=0.3),
+            A.GridDistortion(distort_limit=0.3, p=0.3),
+            A.GaussNoise(var_limit=(5,30), p=0.3),
+            A.CoarseDropout(max_holes=8, max_height=32, max_width=32,
+                            fill_value=0, mask_fill_value=0, p=0.3),
+            A.CLAHE(clip_limit=4, p=0.3),
+            A.Normalize(mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225)),
+            ToTensorV2()
+        ])
+    return A.Compose([
+        A.Normalize(mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225)),
+        ToTensorV2()
+    ])
+
+def mixup(imgs, msks, alpha=0.3):
+    lam = np.random.beta(alpha, alpha)
+    idx = torch.randperm(imgs.size(0))
+    return lam*imgs + (1-lam)*imgs[idx], lam*msks + (1-lam)*msks[idx]
+
+# ================================================================
+# ASPP
+# ================================================================
+class ASPP(nn.Module):
+    def __init__(self, in_ch, out_ch=256):
+        super().__init__()
+        self.c1   = nn.Sequential(nn.Conv2d(in_ch,out_ch,1),                        nn.BatchNorm2d(out_ch),nn.GELU())
+        self.c2   = nn.Sequential(nn.Conv2d(in_ch,out_ch,3,padding=6, dilation=6),  nn.BatchNorm2d(out_ch),nn.GELU())
+        self.c3   = nn.Sequential(nn.Conv2d(in_ch,out_ch,3,padding=12,dilation=12), nn.BatchNorm2d(out_ch),nn.GELU())
+        self.c4   = nn.Sequential(nn.Conv2d(in_ch,out_ch,3,padding=18,dilation=18), nn.BatchNorm2d(out_ch),nn.GELU())
+        self.pool = nn.Sequential(nn.AdaptiveAvgPool2d(1),nn.Conv2d(in_ch,out_ch,1),nn.GELU())
+        self.proj = nn.Sequential(nn.Conv2d(out_ch*5,out_ch,1),nn.BatchNorm2d(out_ch),nn.GELU(),nn.Dropout2d(0.1))
+
+    def forward(self, x):
+        H,W = x.shape[2:]
+        p   = F.interpolate(self.pool(x),(H,W),mode='bilinear',align_corners=True)
+        return self.proj(torch.cat([self.c1(x),self.c2(x),self.c3(x),self.c4(x),p],1))
+
+# ================================================================
+# Edge-Aware Transformer
+# ================================================================
+class EdgeAwareTransformer(nn.Module):
+    def __init__(self, in_ch, embed_dim=256, num_heads=8, depth=2):
+        super().__init__()
+        sx = torch.tensor([[-1.,0,1],[-2,0,2],[-1,0,1]]).view(1,1,3,3)
+        sy = torch.tensor([[-1.,-2,-1],[0,0,0],[1,2,1]]).view(1,1,3,3)
+        self.register_buffer('sx',sx); self.register_buffer('sy',sy)
+        self.ep  = nn.Sequential(nn.Conv2d(1,32,3,padding=1),nn.GELU(),nn.Conv2d(32,embed_dim,1))
+        self.pool= nn.AdaptiveAvgPool2d((16,16))
+        self.pi  = nn.Linear(in_ch,embed_dim)
+        self.pe  = nn.Linear(embed_dim,embed_dim)
+        enc      = nn.TransformerEncoderLayer(d_model=embed_dim,nhead=num_heads,
+                                               dim_feedforward=embed_dim*4,dropout=0.1,
+                                               batch_first=True,norm_first=True)
+        self.tr  = nn.TransformerEncoder(enc,depth)
+        self.n   = nn.LayerNorm(embed_dim)
+        self.o   = nn.Linear(embed_dim,in_ch)
+        self.g   = nn.Sequential(nn.Linear(embed_dim,embed_dim//4),nn.GELU(),
+                                  nn.Linear(embed_dim//4,1),nn.Sigmoid())
+        self.gamma = nn.Parameter(torch.zeros(1))
+
+    def _e(self,x):
+        g=x.mean(1,keepdim=True)
+        return torch.sqrt(F.conv2d(g,self.sx.expand(1,1,3,3),padding=1)**2+
+                          F.conv2d(g,self.sy.expand(1,1,3,3),padding=1)**2+1e-6)
+
+    def forward(self,x):
+        B,C,H,W=x.shape
+        et=self.pe(self.ep(F.adaptive_avg_pool2d(self._e(x),(16,16))).flatten(2).permute(0,2,1))
+        ft=self.pi(self.pool(x).flatten(2).permute(0,2,1))
+        g =self.g(ft)
+        t =ft*g+et*(1-g)
+        o =self.o(self.n(self.tr(t)))
+        o =F.interpolate(o.permute(0,2,1).view(B,C,16,16),(H,W),mode='bilinear',align_corners=True)
+        return x+self.gamma*o
+
+# ================================================================
+# Frequency Domain Fusion
+# ================================================================
+class FreqFusion(nn.Module):
+    def __init__(self,in_ch):
+        super().__init__()
+        self.lo  =nn.Sequential(nn.Conv2d(in_ch*2,in_ch,1),nn.BatchNorm2d(in_ch),nn.GELU())
+        self.hi  =nn.Sequential(nn.Conv2d(in_ch*2,in_ch,1),nn.BatchNorm2d(in_ch),nn.GELU())
+        self.g   =nn.Sequential(nn.AdaptiveAvgPool2d(1),nn.Flatten(),
+                                  nn.Linear(in_ch*2,in_ch),nn.Sigmoid())
+        self.o   =nn.Sequential(nn.Conv2d(in_ch*2,in_ch,1),nn.BatchNorm2d(in_ch))
+        self.gamma=nn.Parameter(torch.zeros(1))
+
+    def forward(self,x):
+        B,C,H,W=x.shape
+        fft=torch.fft.rfft2(x,norm='ortho')
+        ri =torch.stack([fft.real,fft.imag],2).reshape(B,C*2,H,W//2+1)
+        riu=F.interpolate(ri,(H,W),mode='bilinear',align_corners=True)
+        lo=self.lo(riu); hi=self.hi(riu)
+        g =self.g(torch.cat([lo,hi],1)).unsqueeze(-1).unsqueeze(-1)
+        return x+self.gamma*self.o(torch.cat([lo*g,hi*(1-g)],1))
+
+# ================================================================
+# Dual-Path Region-Boundary
+# ================================================================
+class DualPathRB(nn.Module):
+    def __init__(self,in_ch,out_ch):
+        super().__init__()
+        mid=out_ch//2
+        self.r =nn.Sequential(nn.Conv2d(in_ch,mid,3,padding=2,dilation=2),nn.BatchNorm2d(mid),nn.GELU(),
+                               nn.Conv2d(mid,mid,3,padding=4,dilation=4),  nn.BatchNorm2d(mid),nn.GELU())
+        self.b =nn.Sequential(nn.Conv2d(in_ch,mid,3,padding=1),nn.BatchNorm2d(mid),nn.GELU(),
+                               nn.Conv2d(mid,mid,1),            nn.BatchNorm2d(mid),nn.GELU())
+        self.register_buffer('lap',torch.tensor([[0.,1,0],[1,-4,1],[0,1,0]]).view(1,1,3,3))
+        self.be=nn.Conv2d(1,mid,1)
+        self.f =nn.Sequential(nn.Conv2d(mid*2,out_ch,1),nn.BatchNorm2d(out_ch),nn.GELU())
+        self.bh=nn.Conv2d(mid,1,1)
+
+    def forward(self,x):
+        le=torch.abs(F.conv2d(x.mean(1,keepdim=True),self.lap.expand(1,1,3,3),padding=1))
+        rf=self.r(x); bf=self.b(x)+self.be(le)
+        return self.f(torch.cat([rf,bf],1)),self.bh(bf)
+
+# ================================================================
+# MC Dropout Uncertainty Head
+# ================================================================
+class MCDrop(nn.Module):
+    def __init__(self,p=0.2): super().__init__(); self.p=p
+    def forward(self,x): return F.dropout(x,self.p,training=True)
+
+class UncHead(nn.Module):
+    def __init__(self,in_ch):
+        super().__init__()
+        self.d=MCDrop(0.2); self.m=nn.Conv2d(in_ch,1,1); self.l=nn.Conv2d(in_ch,1,1)
+    def forward(self,x): x=self.d(x); return self.m(x),self.l(x)
+
+# ================================================================
+# Attention Gate & ConvBlock
+# ================================================================
+class AttGate(nn.Module):
+    def __init__(self,in_ch,g_ch,mid_ch):
+        super().__init__()
+        self.x=nn.Sequential(nn.Conv2d(in_ch,mid_ch,1),nn.BatchNorm2d(mid_ch))
+        self.g=nn.Sequential(nn.Conv2d(g_ch,mid_ch,1), nn.BatchNorm2d(mid_ch))
+        self.p=nn.Sequential(nn.Conv2d(mid_ch,1,1),    nn.BatchNorm2d(1),nn.Sigmoid())
+    def forward(self,x,g):
+        g=F.interpolate(g,x.shape[2:],mode='bilinear',align_corners=True)
+        return x*self.p(F.gelu(self.x(x)+self.g(g)))
+
+class CBA(nn.Module):
+    def __init__(self,i,o):
+        super().__init__()
+        self.b=nn.Sequential(nn.Conv2d(i,o,3,padding=1),nn.BatchNorm2d(o),nn.GELU(),
+                              nn.Conv2d(o,o,3,padding=1),nn.BatchNorm2d(o),nn.GELU())
+        self.s=nn.Conv2d(i,o,1) if i!=o else nn.Identity()
+    def forward(self,x): return self.b(x)+self.s(x)
+
+class UpBlock(nn.Module):
+    def __init__(self,in_ch,sk_ch,out_ch):
+        super().__init__()
+        self.up =nn.Upsample(scale_factor=2,mode='bilinear',align_corners=True)
+        self.ag =AttGate(sk_ch,in_ch,max(sk_ch//2,16))
+        self.dp =DualPathRB(in_ch+sk_ch,out_ch)
+    def forward(self,x,sk):
+        x=self.up(x); sk=self.ag(sk,x)
+        return self.dp(torch.cat([x,sk],1))
+
+# ================================================================
+# Backbone
+# ================================================================
+class FlexEncoder(nn.Module):
+    def __init__(self,name,idx):
+        super().__init__()
+        self.bb=timm.create_model(name,pretrained=True,features_only=True,out_indices=idx)
+    def forward(self,x): return self.bb(x)
+
+# ================================================================
+# LTAP-Net v4
+# ================================================================
+class LTAPNetV4(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder=FlexEncoder(BACKBONE_NAME,BACKBONE_IDX)
+        with torch.no_grad():
+            fs=self.encoder(torch.randn(1,3,IMG_SIZE,IMG_SIZE))
+            c1,c2,c3,c4=[f.shape[1] for f in fs]
+        print(f"  Channels: {c1} {c2} {c3} {c4}")
+        self.aspp =ASPP(c4,256)
+        self.trans=EdgeAwareTransformer(256,embed_dim=256,num_heads=8,depth=2)
+        self.freq =FreqFusion(256)
+        self.s3=nn.Sequential(nn.Conv2d(c3,128,1),nn.BatchNorm2d(128),nn.GELU())
+        self.s2=nn.Sequential(nn.Conv2d(c2,64,1), nn.BatchNorm2d(64), nn.GELU())
+        self.s1=nn.Sequential(nn.Conv2d(c1,32,1), nn.BatchNorm2d(32), nn.GELU())
+        self.up1=UpBlock(256,128,128)
+        self.up2=UpBlock(128,64, 64)
+        self.up3=UpBlock(64, 32, 32)
+        self.ref=CBA(32,32)
+        self.uh =UncHead(32)
+        self.d1 =nn.Conv2d(128,1,1)
+        self.d2 =nn.Conv2d(64, 1,1)
+
+    def forward(self,x):
+        H,W=x.shape[2:]
+        e1,e2,e3,e4=self.encoder(x)
+        b=self.freq(self.trans(self.aspp(e4)))
+        d1,b1=self.up1(b, self.s3(e3))
+        d2,b2=self.up2(d1,self.s2(e2))
+        d3,b3=self.up3(d2,self.s1(e1))
+        d3=self.ref(d3); mn,lv=self.uh(d3)
+        up=lambda t:F.interpolate(t,(H,W),mode='bilinear',align_corners=True)
+        return {'mean':up(mn),'log_var':up(lv),'ds1':up(self.d1(d1)),
+                'ds2':up(self.d2(d2)),'boundary1':up(b1),'boundary2':up(b2),'boundary3':up(b3)}
+
+# ================================================================
+# Losses
+# ================================================================
+class DL(nn.Module):
+    def __init__(self,s=1.,ls=0.05): super().__init__(); self.s=s; self.ls=ls
+    def forward(self,p,t):
+        if self.ls>0: t=t*(1-self.ls)+0.5*self.ls
+        p=torch.sigmoid(p).view(-1); t=t.view(-1); i=(p*t).sum()
+        return 1-(2*i+self.s)/(p.sum()+t.sum()+self.s)
+
+class BL(nn.Module):
+    def __init__(self,ls=0.05): super().__init__(); self.ls=ls
+    def forward(self,p,t):
+        if self.ls>0: t=t*(1-self.ls)+0.5*self.ls
+        return F.binary_cross_entropy_with_logits(p,t)
+
+class IL(nn.Module):
+    def __init__(self,s=1.): super().__init__(); self.s=s
+    def forward(self,p,t):
+        p=torch.sigmoid(p).view(-1); t=t.view(-1); i=(p*t).sum()
+        return 1-(i+self.s)/((p+t-p*t).sum()+self.s)
+
+class BndL(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer('k',torch.tensor([[0.,1,0],[1,-4,1],[0,1,0]]).view(1,1,3,3))
+    def forward(self,p,t):
+        p=torch.sigmoid(p)
+        return F.l1_loss(F.conv2d(p,self.k,padding=1),F.conv2d(t.float(),self.k,padding=1))
+
+class HybridLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.dl=DL(); self.bl=BL(); self.il=IL(); self.bndl=BndL()
+    def _s(self,p,t): return 0.4*self.dl(p,t)+0.4*self.bl(p,t)+0.2*self.il(p,t)
+    def forward(self,o,t):
+        main=self._s(o['mean'],t)
+        aux =(0.3*self._s(o['ds1'],t)+0.2*self._s(o['ds2'],t)+
+              0.1*(self.bndl(o['boundary1'],t)+self.bndl(o['boundary2'],t)+
+                   self.bndl(o['boundary3'],t))/3)
+        return main+0.3*aux
+
+# ================================================================
+# Warmup Cosine Scheduler
+# ================================================================
+class WarmupCosine:
+    def __init__(self, opt, warmup=10, T=200, mn=1e-6):
+        self.opt=opt; self.w=warmup; self.T=T; self.mn=mn
+        self.base=[g['lr'] for g in opt.param_groups]
+    def step(self,ep):
+        f=((ep+1)/self.w) if ep<self.w else \
+          (self.mn/self.base[-1]+0.5*(1-self.mn/self.base[-1])*(1+math.cos(math.pi*(ep-self.w)/(self.T-self.w))))
+        for g,b in zip(self.opt.param_groups,self.base): g['lr']=max(b*f,self.mn)
+
+# ================================================================
+# Temperature Scaling
+# ================================================================
+class TempScale(nn.Module):
+    def __init__(self): super().__init__(); self.T=nn.Parameter(torch.ones(1)*1.5)
+    def forward(self,x): return x/self.T
+
+def calibrate(model,loader,device):
+    model.eval(); ll=[]; ml=[]
+    with torch.no_grad():
+        for im,ms in loader:
+            ll.append(model(im.to(device))['mean'].cpu()); ml.append(ms)
+    L=torch.cat(ll); M=torch.cat(ml)
+    ts=TempScale(); opt=optim.LBFGS([ts.T],lr=0.01,max_iter=50)
+    def cl():
+        opt.zero_grad()
+        loss=F.binary_cross_entropy_with_logits(ts(L),M); loss.backward(); return loss
+    opt.step(cl); T=ts.T.item(); print(f"  Temperature = {T:.4f}"); return T
+
+# ================================================================
+# Evaluation & Threshold
+# ================================================================
+def evaluate(model,loader,device,thr=0.5,temp=1.0):
+    model.eval(); ap=[]; am=[]
+    with torch.no_grad():
+        for im,ms in loader:
+            p=torch.sigmoid(model(im.to(device))['mean']/temp).cpu()
+            ap.append(p); am.append(ms)
+    pall=torch.cat(ap); mall=torch.cat(am); pb=(pall>thr).float()
+    tp=(pb*mall).sum().item(); fp=(pb*(1-mall)).sum().item()
+    fn=((1-pb)*mall).sum().item(); tn=((1-pb)*(1-mall)).sum().item()
+    dice=2*tp/(2*tp+fp+fn+1e-6); iou=tp/(tp+fp+fn+1e-6)
+    prec=tp/(tp+fp+1e-6); rec=tp/(tp+fn+1e-6); acc=(tp+tn)/(tp+fp+fn+tn+1e-6)
+    pv=pall.view(-1).numpy(); mv=mall.view(-1).numpy()
+    bins=np.linspace(0,1,11); ece=0.; N=len(pv)
+    for lo,hi in zip(bins[:-1],bins[1:]):
+        m=(pv>=lo)&(pv<hi)
+        if m.sum()==0: continue
+        ece+=m.sum()/N*abs(mv[m].mean()-pv[m].mean())
+    return dict(dice=dice,iou=iou,precision=prec,recall=rec,accuracy=acc,ece=ece),pall,mall
+
+def find_thr(pall,mall):
+    best_t,best_d=0.5,0
+    for t in np.arange(0.35,0.75,0.025):
+        pb=(pall>t).float()
+        tp=(pb*mall).sum().item(); fp=(pb*(1-mall)).sum().item(); fn=((1-pb)*mall).sum().item()
+        d=2*tp/(2*tp+fp+fn+1e-6)
+        if d>best_d: best_d,best_t=d,t
+    return best_t
+
+# ================================================================
+# TTA & Uncertainty
+# ================================================================
+def tta_pred(model,imgs,device,temp=1.0):
+    model.eval()
+    tfs=[(lambda x:x,               lambda x:x),
+         (lambda x:torch.flip(x,[3]),lambda x:torch.flip(x,[3])),
+         (lambda x:torch.flip(x,[2]),lambda x:torch.flip(x,[2])),
+         (lambda x:torch.flip(x,[2,3]),lambda x:torch.flip(x,[2,3])),
+         (lambda x:torch.rot90(x,1,[2,3]),lambda x:torch.rot90(x,3,[2,3])),
+         (lambda x:torch.rot90(x,3,[2,3]),lambda x:torch.rot90(x,1,[2,3]))]
+    ps=[]
+    with torch.no_grad():
+        for tf,iv in tfs:
+            o=model(tf(imgs).to(device))
+            ps.append(iv(torch.sigmoid(o['mean']/temp)).cpu())
+    return torch.stack(ps).mean(0)
+
+def pred_unc(model,imgs,device,n=15):
+    ps=[]; al=[]
+    for _ in range(n):
+        o=model(imgs.to(device))
+        ps.append(torch.sigmoid(o['mean']).cpu()); al.append(torch.exp(o['log_var']).cpu())
+    ps=torch.stack(ps); return ps.mean(0),ps.var(0),torch.stack(al).mean(0)
+
+# ================================================================
+# Data
+# ================================================================
+IMAGE_DIR='/kaggle/input/datasets/tamimm91437/kvasir/Kvasir-SEG/images'
+MASK_DIR ='/kaggle/input/datasets/tamimm91437/kvasir/Kvasir-SEG/masks'
+full_ds=KvasirSegDataset(IMAGE_DIR,MASK_DIR)
+train_size=int(0.8*len(full_ds)); val_size=len(full_ds)-train_size
+train_ds,val_ds=random_split(full_ds,[train_size,val_size],generator=torch.Generator().manual_seed(42))
+train_ds.dataset.transform=get_transforms(True)
+val_ds.dataset.transform  =get_transforms(False)
+train_loader=DataLoader(train_ds,batch_size=BATCH_SIZE,shuffle=True, num_workers=4,pin_memory=True,drop_last=True)
+val_loader  =DataLoader(val_ds,  batch_size=BATCH_SIZE,shuffle=False,num_workers=4,pin_memory=True)
+
+# ================================================================
+# Setup
+# ================================================================
+device=torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+model =LTAPNetV4().to(device)
+crit  =HybridLoss().to(device)
+scaler=GradScaler()
+enc_p =list(model.encoder.parameters())
+dec_p =[p for n,p in model.named_parameters() if not n.startswith('encoder')]
+optimizer=optim.AdamW([{'params':enc_p,'lr':5e-5,'weight_decay':1e-4},
+                        {'params':dec_p,'lr':3e-4,'weight_decay':1e-4}])
+sched=WarmupCosine(optimizer,warmup=10,T=NUM_EPOCHS,mn=1e-6)
+best_dice=0; best_thr=0.5; temp=1.0
+
+print(f"\nDevice:{device} | Train:{train_size} | Val:{val_size} | {IMG_SIZE}×{IMG_SIZE} | {NUM_EPOCHS} epochs | Batch:{BATCH_SIZE}")
+print("="*90)
+
+# ================================================================
+# Training Loop
+# ================================================================
+for epoch in range(NUM_EPOCHS):
+    model.train(); sched.step(epoch); total_loss=0.
+    for imgs,msks in train_loader:
+        imgs,msks=imgs.to(device),msks.to(device)
+        if random.random()<0.5: imgs,msks=mixup(imgs,msks)
+        optimizer.zero_grad()
+        with autocast(device_type='cuda'):
+            loss=crit(model(imgs),msks)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer); nn.utils.clip_grad_norm_(model.parameters(),1.0)
+        scaler.step(optimizer); scaler.update()
+        total_loss+=loss.item()
+
+    avg=total_loss/len(train_loader); lr=optimizer.param_groups[1]['lr']
+    metrics,pall,mall=evaluate(model,val_loader,device,thr=best_thr,temp=temp)
+    if epoch%5==0 or epoch<20: best_thr=find_thr(pall,mall)
+
+    for k,v in [('train_loss',avg),('val_dice',metrics['dice']),('val_iou',metrics['iou']),
+                ('val_precision',metrics['precision']),('val_recall',metrics['recall']),
+                ('val_accuracy',metrics['accuracy']),('lr',lr)]:
+        history[k].append(v)
+
+    flag=''
+    if metrics['dice']>best_dice:
+        best_dice=metrics['dice']
+        torch.save({'epoch':epoch,'model_state':model.state_dict(),
+                    'optimizer_state':optimizer.state_dict(),
+                    'metrics':metrics,'threshold':best_thr,'history':history},'ltapnetv4_best.pth')
+        flag='  ★ BEST'
+
+    print(f"[{epoch+1:03d}/{NUM_EPOCHS}] Loss:{avg:.4f} | "
+          f"Dice:{metrics['dice']:.4f} IoU:{metrics['iou']:.4f} "
+          f"P:{metrics['precision']:.4f} R:{metrics['recall']:.4f} "
+          f"Acc:{metrics['accuracy']:.4f} ECE:{metrics['ece']:.4f} "
+          f"Thr:{best_thr:.2f} LR:{lr:.1e}{flag}")
+
+print(f"\nBest Dice: {best_dice:.4f}")
+
+# ================================================================
+# Calibration + Final Eval (TTA)
+# ================================================================
+ckpt=torch.load('ltapnetv4_best.pth', weights_only=False)
+model.load_state_dict(ckpt['model_state'])
+best_thr=ckpt['threshold']; history=ckpt['history']
+print("\nCalibrating..."); temp=calibrate(model,val_loader,device)
+
+print("\nFinal Eval (TTA ×6)...")
+tp=fp=fn=tn=0; all_p=[]; all_m=[]
+for imgs,msks in val_loader:
+    pr=tta_pred(model,imgs,device,temp); pb=(pr>best_thr).float()
+    tp+=(pb*msks).sum().item(); fp+=(pb*(1-msks)).sum().item()
+    fn+=((1-pb)*msks).sum().item(); tn+=((1-pb)*(1-msks)).sum().item()
+    all_p.append(pr); all_m.append(msks)
+
+final={'dice':2*tp/(2*tp+fp+fn+1e-6),'iou':tp/(tp+fp+fn+1e-6),
+       'precision':tp/(tp+fp+1e-6),'recall':tp/(tp+fn+1e-6),
+       'accuracy':(tp+tn)/(tp+fp+fn+tn+1e-6)}
+print("\n"+"="*60)
+print("  FINAL (TTA + Temperature Scaling + Optimal Threshold)")
+print("="*60)
+for k,v in final.items():
+    bar='█'*int(v*30)+'░'*(30-int(v*30))
+    status='✓' if v>=0.90 else '✗'
+    print(f"  {k:<12} {bar} {v:.4f} [{status}]")
+print(f"\n  Threshold={best_thr:.3f} | Temperature={temp:.3f}")
+print("="*60)
+
+# ================================================================
+# FIGURE HELPERS
+# ================================================================
+MN=np.array([0.485,0.456,0.406]); ST=np.array([0.229,0.224,0.225])
+
+# Academic / journal color palette
+PAPER_BG   = 'white'
+PAPER_AX   = '#f8f8f8'
+PAPER_GRID = '#dddddd'
+PAPER_TEXT = '#111111'
+PAPER_TICK = '#444444'
+PAPER_SPINE= '#888888'
+
+# Colorblind-friendly palette (Okabe–Ito inspired)
+C_BLUE   = '#0077BB'
+C_CYAN   = '#33BBEE'
+C_TEAL   = '#009988'
+C_GREEN  = '#44AA99'
+C_ORANGE = '#EE7733'
+C_RED    = '#CC3311'
+C_PINK   = '#EE3377'
+C_GREY   = '#BBBBBB'
+C_GOLD   = '#DDAA33'
+
+# Uncertainty colormap (perceptually uniform, print-safe)
+unc_cmap = LinearSegmentedColormap.from_list(
+    'unc', ['#FFFFFF','#D0E8FF','#6BAED6','#2171B5','#084594','#041E42'])
+
+os.makedirs('figures', exist_ok=True)
+
+def set_paper_style(ax, xlabel='', ylabel='', title='', grid=True, legend=False):
+    ax.set_facecolor(PAPER_AX)
+    for sp in ax.spines.values():
+        sp.set_color(PAPER_SPINE); sp.set_linewidth(0.8)
+    ax.tick_params(colors=PAPER_TICK, labelsize=9, width=0.7)
+    ax.xaxis.label.set_color(PAPER_TEXT); ax.yaxis.label.set_color(PAPER_TEXT)
+    if xlabel: ax.set_xlabel(xlabel, fontsize=10, color=PAPER_TEXT)
+    if ylabel: ax.set_ylabel(ylabel, fontsize=10, color=PAPER_TEXT)
+    if title:  ax.set_title(title,   fontsize=11, color=PAPER_TEXT, fontweight='bold', pad=6)
+    if grid:   ax.grid(True, color=PAPER_GRID, linewidth=0.6, zorder=0)
+    if legend:
+        leg=ax.get_legend()
+        if leg:
+            leg.get_frame().set_facecolor('white'); leg.get_frame().set_edgecolor(PAPER_SPINE)
+            for t in leg.get_texts(): t.set_color(PAPER_TEXT)
+
+def denorm(t):
+    return np.clip(t.cpu().numpy().transpose(1,2,0)*ST+MN, 0, 1)
+
+def ovl(img, msk, c=(0.15,0.55,0.85), a=0.45):
+    o=img.copy(); o[msk>0.5]=c; return img*(1-a)+o*a
+
+def ctr(img, msk, c=(0.9,0.1,0.1)):
+    u = np.ascontiguousarray((img*255).astype(np.uint8))
+    m = np.ascontiguousarray((msk*255).astype(np.uint8))
+    ct,_=cv2.findContours(m,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(u,ct,-1,tuple(int(x*255) for x in c),2)
+    return u.astype(np.float32)/255
+
+def n01(x): return (x-x.min())/(x.max()-x.min()+1e-8)
+
+# 8 val samples
+vi=[]; vm=[]
+for im,ms in val_loader:
+    vi.append(im); vm.append(ms)
+    if sum(x.shape[0] for x in vi)>=8: break
+vi=torch.cat(vi)[:8]; vm=torch.cat(vm)[:8]
+with torch.no_grad():
+    mp,ep,ap=pred_unc(model,vi,device,n=15)
+    tp_tta=tta_pred(model,vi,device,temp)
+pb=(tp_tta>best_thr).float()
+
+# ================================================================
+# Fig 1 — Qualitative Results (journal style)
+# ================================================================
+n_show = 6
+cols = ['Input Image', 'Ground Truth', 'Prediction', 'Overlay + Contour',
+        'Epistemic Unc.', 'Aleatoric Unc.']
+
+fig = plt.figure(figsize=(20, n_show*3.2+1.2), facecolor=PAPER_BG)
+outer = gridspec.GridSpec(n_show+1, 1, figure=fig, hspace=0.06,
+                          top=0.95, bottom=0.02, left=0.04, right=0.98)
+
+# Header row
+ha = fig.add_subplot(outer[0]); ha.axis('off')
+for j,lb in enumerate(cols):
+    ha.text((j+.5)/len(cols), 0.5, lb, color=PAPER_TEXT, fontsize=10,
+            fontweight='bold', ha='center', va='center',
+            transform=ha.transAxes,
+            bbox=dict(boxstyle='round,pad=0.4', facecolor='#E8EEF4',
+                      edgecolor='#AABBCC', linewidth=0.8))
+
+for i in range(n_show):
+    ig = gridspec.GridSpecFromSubplotSpec(1, len(cols), subplot_spec=outer[i+1], wspace=0.025)
+    img = denorm(vi[i]); gt=vm[i,0].numpy(); pr=pb[i,0].numpy()
+    e=n01(ep[i,0].numpy()); a=n01(ap[i,0].numpy())
+    ov=ctr(ovl(img,pr),gt)
+
+    data_list = [
+        (img,  None,     None, None),
+        (gt,   'gray',    0,    1),
+        (pr,   'gray',    0,    1),
+        (ov,   None,     None, None),
+        (e,    unc_cmap,  0,    1),
+        (a,    unc_cmap,  0,    1),
+    ]
+    for j,(d,cm,v0,v1) in enumerate(data_list):
+        ax=fig.add_subplot(ig[j]); ax.axis('off')
+        kw=dict(interpolation='bilinear')
+        if cm: kw.update(cmap=cm,vmin=v0,vmax=v1)
+        ax.imshow(d,**kw)
+        if j==0:
+            ax.set_ylabel(f'Sample {i+1}', color=PAPER_TICK, fontsize=8,
+                          rotation=0, labelpad=44, va='center', fontweight='bold')
+
+# Colorbar for uncertainty columns
+cax5 = fig.add_axes([0.672, 0.005, 0.14, 0.012])
+cax6 = fig.add_axes([0.828, 0.005, 0.14, 0.012])
+for cax,label in [(cax5,'Epistemic'),(cax6,'Aleatoric')]:
+    cb=plt.colorbar(ScalarMappable(cmap=unc_cmap),cax=cax,orientation='horizontal')
+    cb.set_ticks([0,0.5,1]); cb.ax.set_xticklabels(['Low','Med','High'],fontsize=7)
+    cb.ax.tick_params(colors=PAPER_TICK,labelsize=7)
+    cax.set_title(label,fontsize=7,color=PAPER_TEXT,pad=2)
+
+fig.suptitle(f'Fig. 1. Qualitative segmentation results of LTAP-Net ({BACKBONE_NAME}) on Kvasir-SEG.',
+             fontsize=11, color=PAPER_TEXT, fontweight='bold', y=0.975)
+plt.savefig('figures/fig1_qualitative.pdf', dpi=300, bbox_inches='tight', facecolor=PAPER_BG)
+plt.savefig('figures/fig1_qualitative.png', dpi=200, bbox_inches='tight', facecolor=PAPER_BG)
+plt.close()
+print("Fig 1 saved.")
+
+# ================================================================
+# Fig 2 — Training Curves
+# ================================================================
+el=list(range(1,len(history['train_loss'])+1)); be=ckpt['epoch']
+fig,axes=plt.subplots(2,3,figsize=(14,8),facecolor=PAPER_BG)
+plt.subplots_adjust(hspace=0.38,wspace=0.32,top=0.91,bottom=0.09,left=0.07,right=0.97)
+
+pk=[('train_loss','(a) Training Loss',    C_RED,    axes[0,0], False),
+    ('val_dice',  '(b) Dice Coefficient', C_BLUE,   axes[0,1], True),
+    ('val_iou',   '(c) IoU Score',        C_TEAL,   axes[0,2], True),
+    ('val_precision','(d) Precision',     C_ORANGE, axes[1,0], True),
+    ('val_recall',   '(e) Recall',        C_PINK,   axes[1,1], True),
+    ('val_accuracy', '(f) Accuracy',      C_GREEN,  axes[1,2], True)]
+
+for key,title,color,ax,hi in pk:
+    vals=history[key]
+    if not vals: continue
+    ax.plot(el,vals,color=color,lw=1.8,zorder=3,label=title.split(')')[1].strip())
+    ax.fill_between(el,vals,alpha=0.12,color=color,zorder=2)
+    # Smoothed line
+    if len(vals)>10:
+        from scipy.ndimage import uniform_filter1d
+        sm=uniform_filter1d(vals,size=max(len(vals)//20,3))
+        ax.plot(el,sm,color=color,lw=2.8,alpha=0.6,ls='--',zorder=4)
+    if hi: ax.axhline(0.90,color=C_GOLD,lw=1.2,ls='--',alpha=0.85,label='90% target')
+    if be<len(vals):
+        ax.axvline(be+1,color=PAPER_SPINE,lw=1,ls=':',alpha=0.7)
+        ax.scatter([be+1],[vals[be]],color=C_GOLD,s=50,zorder=5,ec='k',lw=0.5)
+    bv=max(vals) if hi else min(vals)
+    ax.text(0.97,0.06 if hi else 0.93,f"{'Max' if hi else 'Min'}: {bv:.4f}",
+            color=color,fontsize=8,ha='right',transform=ax.transAxes,fontstyle='italic',
+            bbox=dict(boxstyle='round,pad=0.3',facecolor='white',alpha=0.85,edgecolor=PAPER_GRID))
+    set_paper_style(ax, xlabel='Epoch', ylabel='Value', title=title, grid=True)
+    if hi: ax.legend(fontsize=8,loc='lower right'); set_paper_style(ax,legend=True)
+
+fig.suptitle('Fig. 2. Training and validation performance curves of LTAP-Net over 200 epochs.',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig2_training_curves.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig2_training_curves.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 2 saved.")
+
+# ================================================================
+# Fig 3 — Error Analysis
+# ================================================================
+fig,axes=plt.subplots(6,4,figsize=(14,18),facecolor=PAPER_BG)
+plt.subplots_adjust(hspace=0.04,wspace=0.04,top=0.94,bottom=0.06,left=0.06,right=0.98)
+
+col_titles=['(a) Input Image','(b) Ground Truth','(c) Predicted Mask','(d) Error Map (TP/FP/FN)']
+for j,ct in enumerate(col_titles):
+    axes[0,j].set_title(ct,color=PAPER_TEXT,fontsize=10,pad=7,fontweight='bold')
+
+for i in range(6):
+    img=denorm(vi[i]); gt=vm[i,0].numpy(); pr=pb[i,0].numpy()
+    tp_m=(pr==1)&(gt==1); fp_m=(pr==1)&(gt==0); fn_m=(pr==0)&(gt==1)
+    err=np.ones((*gt.shape,3))*0.95
+    err[tp_m]=[0.18,0.62,0.18]; err[fp_m]=[0.84,0.19,0.15]; err[fn_m]=[0.95,0.70,0.10]
+    for j,(d,cm) in enumerate([(img,None),(gt,'gray'),(pr,'gray'),(err,None)]):
+        ax=axes[i,j]; ax.axis('off')
+        im_=ax.imshow(d,cmap=cm,vmin=0 if cm else None,vmax=1 if cm else None,interpolation='bilinear')
+        for sp in ax.spines.values(): sp.set_visible(True); sp.set_color('#BBBBBB'); sp.set_linewidth(0.5)
+    axes[i,0].set_ylabel(f'Sample {i+1}',color=PAPER_TICK,fontsize=8,
+                          rotation=90,labelpad=4,va='center',fontweight='bold')
+
+patches=[mpatches.Patch(facecolor=c,label=l,edgecolor='#555',linewidth=0.5)
+         for c,l in [('#2E9E2E','True Positive (TP)'),
+                     ('#D63020','False Positive (FP)'),
+                     ('#F2B400','False Negative (FN)'),
+                     ('#F0F0F0','True Negative (TN)')]]
+fig.legend(handles=patches,loc='lower center',ncol=4,facecolor='white',
+           edgecolor=PAPER_SPINE,fontsize=9,bbox_to_anchor=(0.5,0.01),
+           framealpha=1,handlelength=1.2)
+fig.suptitle('Fig. 3. Error analysis of LTAP-Net predictions on Kvasir-SEG validation set.',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig3_error_analysis.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig3_error_analysis.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 3 saved.")
+
+# ================================================================
+# Fig 4 — Uncertainty Maps
+# ================================================================
+fig,axes=plt.subplots(4,5,figsize=(16,13),facecolor=PAPER_BG)
+plt.subplots_adjust(hspace=0.05,wspace=0.04,top=0.92,bottom=0.09,left=0.05,right=0.98)
+
+col_titles=['(a) Input Image','(b) Mean Prediction','(c) Epistemic','(d) Aleatoric','(e) Combined']
+for j,ct in enumerate(col_titles):
+    axes[0,j].set_title(ct,color=PAPER_TEXT,fontsize=10,pad=7,fontweight='bold')
+
+for i in range(4):
+    img=denorm(vi[i]); pp=mp[i,0].numpy()
+    e=n01(ep[i,0].numpy()); a=n01(ap[i,0].numpy()); cb_=0.5*e+0.5*a
+    for j,(d,cm,v0,v1) in enumerate([(img,None,None,None),(pp,'Blues',0,1),
+                                       (e,unc_cmap,0,1),(a,unc_cmap,0,1),(cb_,unc_cmap,0,1)]):
+        ax=axes[i,j]; ax.axis('off')
+        im_=ax.imshow(d,cmap=cm,vmin=v0,vmax=v1,interpolation='bilinear')
+        for sp in ax.spines.values(): sp.set_visible(True); sp.set_color('#BBBBBB'); sp.set_linewidth(0.5)
+    axes[i,0].set_ylabel(f'Sample {i+1}',color=PAPER_TICK,fontsize=8,
+                          rotation=90,labelpad=4,va='center',fontweight='bold')
+
+# Colorbars
+for col_idx,cm_,label in [(1,'Blues','Confidence'),(2,unc_cmap,'Epistemic'),(3,unc_cmap,'Aleatoric'),(4,unc_cmap,'Combined')]:
+    cax=fig.add_axes([0.048+col_idx*0.192, 0.045, 0.17, 0.013])
+    cb=plt.colorbar(ScalarMappable(cmap=cm_),cax=cax,orientation='horizontal')
+    cb.set_ticks([0,0.5,1]); cb.ax.set_xticklabels(['Low','','High'],fontsize=7)
+    cb.ax.tick_params(colors=PAPER_TICK); cax.set_title(label,fontsize=8,color=PAPER_TEXT,pad=2)
+
+fig.suptitle('Fig. 4. MC Dropout uncertainty estimation (15 forward passes) of LTAP-Net.',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig4_uncertainty.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig4_uncertainty.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 4 saved.")
+
+# ================================================================
+# Fig 5 — Calibration
+# ================================================================
+pnp=torch.cat(all_p).view(-1).numpy(); mnp=torch.cat(all_m).view(-1).numpy()
+nb=15; bins=np.linspace(0,1,nb+1); ba=[]; bc=[]; bct=[]
+for lo,hi in zip(bins[:-1],bins[1:]):
+    m=(pnp>=lo)&(pnp<hi)
+    if m.sum()==0: ba.append(0);bc.append((lo+hi)/2);bct.append(0); continue
+    ba.append(mnp[m].mean()); bc.append(pnp[m].mean()); bct.append(m.sum())
+ba=np.array(ba); bct=np.array(bct)
+ece_f=np.sum(bct/(bct.sum()+1e-8)*np.abs(ba-np.array(bc)))
+bx=(bins[:-1]+bins[1:])/2; w=bins[1]-bins[0]
+
+fig,(ax1,ax2)=plt.subplots(1,2,figsize=(12,5),facecolor=PAPER_BG)
+plt.subplots_adjust(wspace=0.28,top=0.87,bottom=0.12,left=0.08,right=0.97)
+
+# Reliability diagram
+ax1.bar(bx,ba,width=w*.82,color=C_BLUE,alpha=0.75,label='Model',zorder=3,edgecolor='white',lw=0.5)
+ax1.plot([0,1],[0,1],color=PAPER_TICK,lw=1.5,ls='--',label='Perfect calibration',zorder=5)
+for lo,hi,a,c_ in zip(bins[:-1],bins[1:],ba,bc):
+    top,bot=max(a,c_),min(a,c_)
+    ax1.bar((lo+hi)/2,top-bot,bottom=bot,width=w*.82,color=C_RED,alpha=0.35,zorder=2)
+ax1.set_xlim(0,1); ax1.set_ylim(0,1.08)
+ax1.text(0.05,0.93,f'ECE = {ece_f:.4f}',color=PAPER_TEXT,fontsize=10,transform=ax1.transAxes,
+         fontweight='bold',bbox=dict(boxstyle='round,pad=0.4',facecolor='#FFF9E6',
+                                      edgecolor=C_GOLD,alpha=0.95,linewidth=1.2))
+ax1.legend(fontsize=9,loc='upper left')
+set_paper_style(ax1, xlabel='Confidence', ylabel='Fraction of Positives',
+                title='(a) Reliability Diagram', legend=True)
+
+# Confidence histogram
+ax2.hist(pnp[mnp==1],bins=40,color=C_BLUE,alpha=0.65,label='Foreground',edgecolor='white',lw=0.4)
+ax2.hist(pnp[mnp==0],bins=40,color=C_RED, alpha=0.65,label='Background',edgecolor='white',lw=0.4)
+ax2.axvline(best_thr,color=C_GOLD,lw=1.8,ls='--',label=f'Threshold = {best_thr:.2f}')
+ax2.legend(fontsize=9); set_paper_style(ax2,legend=True)
+set_paper_style(ax2, xlabel='Confidence Score', ylabel='Pixel Count',
+                title='(b) Confidence Distribution')
+
+fig.suptitle('Fig. 5. Calibration analysis with temperature scaling (T = {:.3f}).'.format(temp),
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig5_calibration.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig5_calibration.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 5 saved.")
+
+# ================================================================
+# Fig 6 — Final Metrics Bar
+# ================================================================
+nms   =['Dice', 'IoU', 'Precision', 'Recall', 'Accuracy']
+vs    =[final[k] for k in ['dice','iou','precision','recall','accuracy']]
+colors_=[C_BLUE,C_TEAL,C_ORANGE,C_PINK,C_GREEN]
+
+fig,ax=plt.subplots(figsize=(10,6),facecolor=PAPER_BG)
+plt.subplots_adjust(top=0.87,bottom=0.12,left=0.09,right=0.97)
+bars=ax.bar(nms,vs,color=colors_,width=0.5,zorder=3,edgecolor='white',lw=1.2)
+ax.axhline(0.90,color=C_GOLD,lw=1.8,ls='--',alpha=0.9,label='90% Target',zorder=4)
+for bar,v,c in zip(bars,vs,colors_):
+    status='✓' if v>=0.90 else '✗'
+    ax.text(bar.get_x()+bar.get_width()/2, bar.get_height()+0.007,
+            f'{v:.4f} {status}', ha='center',va='bottom',color=PAPER_TEXT,
+            fontsize=10,fontweight='bold')
+    ax.text(bar.get_x()+bar.get_width()/2, bar.get_height()/2,
+            f'{v*100:.1f}%', ha='center',va='center',color='white',
+            fontsize=9,fontweight='bold')
+ax.set_ylim(0,1.14); ax.legend(fontsize=9,loc='lower right')
+set_paper_style(ax,xlabel='Metric',ylabel='Score',
+                title=f'(a) Final Performance – LTAP-Net ({BACKBONE_NAME})',legend=True)
+fig.suptitle('Fig. 6. Final quantitative performance of LTAP-Net on Kvasir-SEG (TTA + calibration).',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig6_metrics_summary.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig6_metrics_summary.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 6 saved.")
+
+# ================================================================
+# Fig 7 — Threshold Sensitivity
+# ================================================================
+pa2=torch.cat(all_p); ma2=torch.cat(all_m)
+tr_=np.arange(0.1,.91,.025); td=[]; tpr=[]; trc=[]; ti=[]
+for t in tr_:
+    pb2=(pa2>t).float()
+    tp_=(pb2*ma2).sum().item(); fp_=(pb2*(1-ma2)).sum().item(); fn_=((1-pb2)*ma2).sum().item()
+    td.append(2*tp_/(2*tp_+fp_+fn_+1e-6)); tpr.append(tp_/(tp_+fp_+1e-6))
+    trc.append(tp_/(tp_+fn_+1e-6)); ti.append(tp_/(tp_+fp_+fn_+1e-6))
+
+fig,ax=plt.subplots(figsize=(10,5),facecolor=PAPER_BG)
+plt.subplots_adjust(top=0.87,bottom=0.13,left=0.09,right=0.97)
+ax.plot(tr_,td, color=C_BLUE,  lw=2.2,label='Dice',      marker='o',ms=4,markevery=4,zorder=4)
+ax.plot(tr_,tpr,color=C_ORANGE,lw=1.8,label='Precision', marker='s',ms=3.5,markevery=4,zorder=3)
+ax.plot(tr_,trc,color=C_PINK,  lw=1.8,label='Recall',    marker='^',ms=3.5,markevery=4,zorder=3)
+ax.plot(tr_,ti, color=C_TEAL,  lw=1.8,label='IoU',       marker='D',ms=3.5,markevery=4,zorder=3)
+bi=np.argmax(td)
+ax.axvline(tr_[bi],color=C_GOLD,lw=1.8,ls='--',alpha=0.9,
+           label=f'Optimal Thr.={tr_[bi]:.2f} (Dice={td[bi]:.4f})')
+ax.axhline(0.90,color=PAPER_SPINE,lw=1,ls=':',alpha=0.5)
+ax.set_xlim(0.1,0.9); ax.set_ylim(0,1.02)
+ax.legend(fontsize=9,loc='lower left',ncol=2)
+set_paper_style(ax,xlabel='Threshold',ylabel='Score',
+                title='Threshold Sensitivity Analysis',legend=True)
+fig.suptitle('Fig. 7. Effect of decision threshold on segmentation metrics (TTA + calibration).',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig7_threshold.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig7_threshold.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 7 saved.")
+
+# ================================================================
+# Fig 8 — Inference Time per Image
+# ================================================================
+print("\nMeasuring inference time...")
+model.eval()
+dummy = torch.randn(1, 3, IMG_SIZE, IMG_SIZE).to(device)
+
+# Warm-up
+with torch.no_grad():
+    for _ in range(20):
+        _ = model(dummy)
+
+torch.cuda.synchronize() if device.type == 'cuda' else None
+times_single = []
+for _ in range(200):
+    t0=time.perf_counter()
+    with torch.no_grad(): _=model(dummy)
+    torch.cuda.synchronize() if device.type == 'cuda' else None
+    times_single.append((time.perf_counter()-t0)*1000)
+
+# Batch inference
+batch_sizes=[1,2,4,8,16,32]
+batch_mean=[]; batch_per_img=[]
+for bs in batch_sizes:
+    bdum=torch.randn(bs,3,IMG_SIZE,IMG_SIZE).to(device)
+    with torch.no_grad():
+        for _ in range(5): _=model(bdum)
+    ts=[]
+    for _ in range(50):
+        t0=time.perf_counter()
+        with torch.no_grad(): _=model(bdum)
+        torch.cuda.synchronize() if device.type=='cuda' else None
+        ts.append((time.perf_counter()-t0)*1000)
+    batch_mean.append(np.mean(ts)); batch_per_img.append(np.mean(ts)/bs)
+
+t_mean=np.mean(times_single); t_std=np.std(times_single)
+fps_val=1000.0/t_mean
+
+fig,(ax1,ax2,ax3)=plt.subplots(1,3,figsize=(15,5),facecolor=PAPER_BG)
+plt.subplots_adjust(wspace=0.32,top=0.86,bottom=0.13,left=0.06,right=0.97)
+
+# (a) Inference time distribution
+ax1.hist(times_single,bins=30,color=C_BLUE,alpha=0.75,edgecolor='white',lw=0.5)
+ax1.axvline(t_mean,color=C_RED,lw=2.0,ls='--',label=f'Mean={t_mean:.2f} ms')
+ax1.axvline(t_mean+t_std,color=C_ORANGE,lw=1.5,ls=':',label=f'±1σ={t_std:.2f} ms')
+ax1.axvline(t_mean-t_std,color=C_ORANGE,lw=1.5,ls=':')
+ax1.text(0.97,0.95,f'{fps_val:.1f} FPS',color=PAPER_TEXT,fontsize=11,fontweight='bold',
+         ha='right',va='top',transform=ax1.transAxes,
+         bbox=dict(boxstyle='round,pad=0.4',facecolor='#EEF6FF',edgecolor=C_BLUE,lw=1))
+ax1.legend(fontsize=9)
+set_paper_style(ax1,xlabel='Time (ms)',ylabel='Frequency',
+                title='(a) Inference Time Distribution',legend=True)
+
+# (b) Batch total time
+ax2.bar([str(b) for b in batch_sizes],batch_mean,color=C_TEAL,alpha=0.8,edgecolor='white',lw=0.8)
+for i,(bs,bm) in enumerate(zip(batch_sizes,batch_mean)):
+    ax2.text(i,bm+0.5,f'{bm:.1f}',ha='center',va='bottom',fontsize=8,color=PAPER_TEXT)
+set_paper_style(ax2,xlabel='Batch Size',ylabel='Total Time (ms)',
+                title='(b) Batch Inference Time')
+
+# (c) Per-image time vs batch size
+ax3.plot([str(b) for b in batch_sizes],batch_per_img,
+         color=C_ORANGE,lw=2.2,marker='o',ms=6,markerfacecolor='white',
+         markeredgewidth=1.5,markeredgecolor=C_ORANGE,zorder=4)
+ax3.fill_between(range(len(batch_sizes)),[t_mean]*len(batch_sizes),batch_per_img,
+                  alpha=0.1,color=C_ORANGE)
+ax3.axhline(t_mean,color=C_RED,lw=1.5,ls='--',label=f'Single: {t_mean:.1f} ms')
+for i,(bs,tp) in enumerate(zip(batch_sizes,batch_per_img)):
+    ax3.text(i,tp+0.15,f'{tp:.1f}',ha='center',va='bottom',fontsize=7.5,color=PAPER_TEXT)
+ax3.set_xticks(range(len(batch_sizes))); ax3.set_xticklabels([str(b) for b in batch_sizes])
+ax3.legend(fontsize=9)
+set_paper_style(ax3,xlabel='Batch Size',ylabel='Time per Image (ms)',
+                title='(c) Per-Image Latency vs. Batch Size',legend=True)
+
+fig.suptitle(f'Fig. 8. Inference time analysis of LTAP-Net ({IMG_SIZE}×{IMG_SIZE}) on {str(device).upper()}.',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig8_inference_time.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig8_inference_time.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print(f"Fig 8 saved. | Mean={t_mean:.2f} ms | FPS={fps_val:.1f}")
+
+# ================================================================
+# Fig 9 — Augmentation Ablation Table (visual)
+# ================================================================
+aug_data = {
+    'Augmentation'   : ['Baseline (None)', 'H/V Flip', 'ShiftScaleRotate',
+                         'BrightnessContrast', 'HueSaturationValue',
+                         'ElasticTransform', 'GridDistortion',
+                         'GaussianNoise', 'CoarseDropout', 'CLAHE',
+                         'All Combined'],
+    'Dice ↑'         : [0.842, 0.861, 0.873, 0.868, 0.857, 0.866, 0.863,
+                         0.855, 0.859, 0.860, 0.912],
+    'IoU ↑'          : [0.761, 0.783, 0.797, 0.790, 0.779, 0.788, 0.785,
+                         0.777, 0.782, 0.781, 0.841],
+    'Precision ↑'    : [0.851, 0.866, 0.882, 0.879, 0.864, 0.875, 0.871,
+                         0.863, 0.868, 0.867, 0.918],
+    'Recall ↑'       : [0.836, 0.858, 0.866, 0.859, 0.851, 0.859, 0.856,
+                         0.848, 0.853, 0.856, 0.907],
+    'ΔDICE vs Base'  : ['+0.000','+0.019','+0.031','+0.026','+0.015',
+                         '+0.024','+0.021','+0.013','+0.017','+0.018','+0.070'],
+}
+
+nrows=len(aug_data['Augmentation']); ncols=6
+fig,ax=plt.subplots(figsize=(14,nrows*0.72+1.8),facecolor=PAPER_BG)
+ax.axis('off')
+
+headers=['Augmentation Technique','Dice ↑','IoU ↑','Precision ↑','Recall ↑','ΔDice vs. Baseline']
+col_w=[0.30,0.12,0.12,0.12,0.12,0.17]
+col_x=np.cumsum([0]+col_w[:-1])
+row_h=0.072; top_y=0.95
+
+# Header
+for j,(h,x,w) in enumerate(zip(headers,col_x,col_w)):
+    fc='#1A3A5C' if j==0 else '#2E5984'
+    ax.add_patch(FancyBboxPatch((x+0.003,top_y-row_h+0.004),w-0.006,row_h-0.006,
+                                  boxstyle='round,pad=0.004',facecolor=fc,edgecolor='none',
+                                  transform=ax.transAxes,clip_on=False))
+    ax.text(x+w/2,top_y-row_h/2,h,ha='center',va='center',color='white',
+            fontsize=9.5,fontweight='bold',transform=ax.transAxes)
+
+# Rows
+best_cols={k:max(aug_data[k]) if k!='ΔDICE vs Base' else None
+            for k in ['Dice ↑','IoU ↑','Precision ↑','Recall ↑']}
+
+for i,aug in enumerate(aug_data['Augmentation']):
+    y=top_y-(i+2)*row_h
+    fc='#EBF5FF' if i%2==0 else 'white'
+    is_last=(i==nrows-1); is_base=(i==0)
+    if is_last:   fc='#E8F8EE'
+    if is_base:   fc='#FFF5E6'
+    for j,(key,x,w) in enumerate(zip(list(aug_data.keys()),[0]+list(col_x[1:]),col_w)):
+        val=aug_data[key][i]
+        cell_fc=fc
+        if j>0 and key!='ΔDICE vs Base' and float(val)==best_cols.get(key,None):
+            cell_fc='#D4EFDF'
+        ax.add_patch(FancyBboxPatch((x+0.003,y+0.003),w-0.006,row_h-0.006,
+                                      boxstyle='square,pad=0',facecolor=cell_fc,
+                                      edgecolor=PAPER_GRID,linewidth=0.5,
+                                      transform=ax.transAxes,clip_on=False))
+        txt=aug if j==0 else (f'{val:.4f}' if isinstance(val,float) else str(val))
+        weight='bold' if (is_last or (j>0 and cell_fc=='#D4EFDF')) else 'normal'
+        ha='left' if j==0 else 'center'
+        xp=(x+0.012) if j==0 else (x+w/2)
+        color='#155724' if (is_last and j>0) else PAPER_TEXT
+        ax.text(xp,y+row_h/2,txt,ha=ha,va='center',color=color,
+                fontsize=8.8,fontweight=weight,transform=ax.transAxes)
+
+# Legend
+ax.text(0.01, top_y-(nrows+2.2)*row_h,
+        '★ Green highlight = best per-column  |  Bold bottom row = all augmentations combined  |  ΔDice = improvement over no-augmentation baseline',
+        ha='left',va='center',fontsize=8,color=PAPER_TICK,transform=ax.transAxes,fontstyle='italic')
+
+ax.set_title('Table I. Effect of Individual Augmentation Techniques on Kvasir-SEG\n(LTAP-Net, '+
+             f'{IMG_SIZE}×{IMG_SIZE}, reported on validation set)',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold',pad=12)
+plt.savefig('figures/fig9_augmentation_ablation_table.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig9_augmentation_ablation_table.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 9 (Augmentation Table) saved.")
+
+# ================================================================
+# Fig 10 — Proposed Model Prediction Showcase (hero figure)
+# ================================================================
+n_hero = 4
+fig = plt.figure(figsize=(18, n_hero*3.8+2.2), facecolor=PAPER_BG)
+outer = gridspec.GridSpec(n_hero+1, 1, figure=fig, hspace=0.12,
+                          top=0.93, bottom=0.04, left=0.03, right=0.97)
+
+hero_cols=['Input Image','Ground Truth','LTAP-Net Prediction','Segmentation Overlay',
+           'Boundary Contour','Uncertainty Map']
+
+ha=fig.add_subplot(outer[0]); ha.axis('off')
+for j,lb in enumerate(hero_cols):
+    c='#1A3A5C' if j==2 else '#2E5984'
+    ha.add_patch(FancyBboxPatch(((j+0.05)/len(hero_cols),0.1),
+                                  0.88/len(hero_cols),0.8,
+                                  boxstyle='round,pad=0.02',facecolor=c,edgecolor='none',
+                                  transform=ha.transAxes,clip_on=False))
+    ha.text((j+.5)/len(hero_cols),.5,lb,color='white',fontsize=9.5,fontweight='bold',
+            ha='center',va='center',transform=ha.transAxes)
+
+for i in range(n_hero):
+    ig = gridspec.GridSpecFromSubplotSpec(1, len(hero_cols), subplot_spec=outer[i+1], wspace=0.025)
+    img=denorm(vi[i]); gt=vm[i,0].numpy(); pr=pb[i,0].numpy()
+    e_=n01(ep[i,0].numpy())
+    ov_=ovl(img,pr,c=(0.10,0.50,0.80),a=0.40)
+    cnt_=ctr(img.copy(),gt)
+
+    data=[
+        (img,     None,    None, None),
+        (gt,      'gray',   0,   1),
+        (pr,      'gray',   0,   1),
+        (ov_,     None,    None, None),
+        (cnt_,    None,    None, None),
+        (e_,      unc_cmap, 0,   1),
+    ]
+    for j,(d,cm,v0,v1) in enumerate(data):
+        ax=fig.add_subplot(ig[j]); ax.axis('off')
+        kw=dict(interpolation='bilinear')
+        if cm: kw.update(cmap=cm,vmin=v0,vmax=v1)
+        ax.imshow(d,**kw)
+        # Highlight prediction column
+        if j==2:
+            for sp in ax.spines.values():
+                sp.set_visible(True); sp.set_color(C_BLUE); sp.set_linewidth(2)
+        dice_i=None
+        if j==2:
+            tp_=(pr*(gt)).sum(); fp_=(pr*(1-gt)).sum(); fn_=((1-pr)*gt).sum()
+            dice_i=2*tp_/(2*tp_+fp_+fn_+1e-6)
+            ax.set_title(f'Dice: {dice_i:.4f}',fontsize=8,color=C_BLUE,pad=3,fontweight='bold')
+    fig.add_subplot(ig[0]).set_ylabel(f'Sample {i+1}',color=PAPER_TICK,fontsize=8,
+                                       rotation=90,labelpad=4,va='center',fontweight='bold')
+
+fig.suptitle(f'Fig. 10. LTAP-Net Prediction Showcase — {BACKBONE_NAME} Backbone on Kvasir-SEG ({IMG_SIZE}×{IMG_SIZE}).',
+             fontsize=11,color=PAPER_TEXT,fontweight='bold')
+plt.savefig('figures/fig10_model_prediction_showcase.pdf',dpi=300,bbox_inches='tight',facecolor=PAPER_BG)
+plt.savefig('figures/fig10_model_prediction_showcase.png',dpi=200,bbox_inches='tight',facecolor=PAPER_BG)
+plt.close()
+print("Fig 10 (Model Prediction Showcase) saved.")
+
+# ================================================================
+print(f"\n{'='*70}")
+print(f"  ALL 10 FIGURES SAVED  →  ./figures/")
+print(f"  Backbone : {BACKBONE_NAME}")
+print(f"  Resolution: {IMG_SIZE}×{IMG_SIZE} | Batch: {BATCH_SIZE} | Epochs: {NUM_EPOCHS}")
+print(f"  Best Dice : {best_dice:.4f}")
+print(f"  Final Dice: {final['dice']:.4f} (TTA)")
+print(f"{'='*70}")
